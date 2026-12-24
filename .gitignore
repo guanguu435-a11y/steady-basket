@@ -1,0 +1,6 @@
+private/
+logs/
+*.log
+.env
+node_modules/
+.steady-basket-state.json
