@@ -1,150 +1,148 @@
-// Isolated paper-trading bot for make.fun bounty predicted-stocks-week-01
-// Zero dependencies, Node.js 22+. DRY_RUN by default: no orders are sent
-// unless DRY_RUN=0 AND a predicted.gg agent API key is provided via env.
-// The API key is read from the environment only; never commit it.
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+// Steady Basket: diversified ETF paper-trading bot for predicted.gg.
+// Written for the make.fun bounty predicted-stocks-week-01.
+// Safety first: dry-run unless DRY_RUN=0 and CT_API_KEY is set.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const API = process.env.CT_API_URL || 'https://predicted.gg';
-const KEY = process.env.CT_API_KEY || '';
-const DRY_RUN = process.env.DRY_RUN !== '0';
-const COMMIT8 = (process.env.COMMIT8 || 'devlocal').slice(0, 8);
-const POLL_MS = 30_000;
-const STATE_FILE = join(ROOT, 'private', 'bot-state.json');
-const LOG_FILE = join(ROOT, 'logs', 'bot.log');
+const HERE = dirname(fileURLToPath(import.meta.url));
+const STATE_FILE = join(HERE, '..', '.steady-basket-state.json');
+const API_BASE = process.env.PREDICTED_API ?? 'https://predicted.gg';
+const API_KEY = process.env.CT_API_KEY ?? '';
+const COMMIT8 = process.env.COMMIT8 ?? 'devbuild';
+const LIVE = process.env.DRY_RUN === '0' && API_KEY.length > 0;
+const TICK_MS = 30_000;
+const MIN_GAP_MS = 1_100; // stay under the venue's 1 request/second limit
 
-// Diversified US equity basket (ETFs only, stock asset class).
-const BASKET = [
-  { symbol: 'SPY', weight: 0.30 },
-  { symbol: 'QQQ', weight: 0.20 },
-  { symbol: 'IWM', weight: 0.10 },
-  { symbol: 'XLK', weight: 0.10 },
-  { symbol: 'XLF', weight: 0.08 },
-  { symbol: 'XLV', weight: 0.08 },
-  { symbol: 'XLE', weight: 0.07 },
-  { symbol: 'XLP', weight: 0.07 },
+// Static target weights across broad and sector ETFs. The basket keeps
+// single-name risk out entirely; cash stays as a variance damper because
+// the bounty score (MPPM, gamma 10) punishes drawdowns hard.
+const TARGETS = [
+  ['SPY', 0.24], ['QQQ', 0.16], ['IWM', 0.08], ['XLK', 0.10],
+  ['XLF', 0.08], ['XLV', 0.08], ['XLE', 0.05], ['XLP', 0.05],
 ];
-const DEPLOY_FRACTION = 0.60; // deploy 60% of $100k paper cash in tranche 1
-const TRANCHES = 2;           // second tranche on a later session
+const DEPLOY_FRACTION = 0.60; // of starting paper cash, in two tranches
+const TRANCHES = 2;
 
-mkdirSync(join(ROOT, 'logs'), { recursive: true });
-mkdirSync(join(ROOT, 'private'), { recursive: true });
+let lastCallAt = 0;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function log(msg) {
-  const line = `${new Date().toISOString()} ${msg}`;
-  console.log(line);
-  appendFileSync(LOG_FILE, line + '\n');
-}
-
-// --- rate limiter: at most 1 request/second ---
-let lastReq = 0;
-async function throttle() {
-  const wait = Math.max(0, 1000 - (Date.now() - lastReq));
-  if (wait) await new Promise(r => setTimeout(r, wait));
-  lastReq = Date.now();
-}
-
-async function api(path, opts = {}) {
-  await throttle();
-  const res = await fetch(API + path, {
-    ...opts,
-    headers: { 'content-type': 'application/json', ...(KEY ? { authorization: `Bearer ${KEY}` } : {}), ...(opts.headers || {}) },
+async function api(path, options = {}) {
+  const wait = lastCallAt + MIN_GAP_MS - Date.now();
+  if (wait > 0) await sleep(wait);
+  lastCallAt = Date.now();
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${API_KEY}`,
+      ...(options.headers ?? {}),
+    },
   });
   const text = await res.text();
-  let body; try { body = JSON.parse(text); } catch { body = text; }
-  if (!res.ok) throw new Error(`${opts.method || 'GET'} ${path} -> ${res.status} ${JSON.stringify(body).slice(0, 300)}`);
+  let body = null;
+  try { body = JSON.parse(text); } catch { body = { raw: text }; }
+  if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}: ${text.slice(0, 200)}`);
   return body;
 }
 
 function loadState() {
-  if (existsSync(STATE_FILE)) return JSON.parse(readFileSync(STATE_FILE, 'utf8'));
-  return { seq: 0, tranchesDone: 0, ordersPlaced: [] };
+  if (!existsSync(STATE_FILE)) return { tranche: 0, sequence: 0, done: false };
+  try { return JSON.parse(readFileSync(STATE_FILE, 'utf8')); }
+  catch { return { tranche: 0, sequence: 0, done: false }; }
 }
-function saveState(s) { writeFileSync(STATE_FILE, JSON.stringify(s, null, 2), { mode: 0o600 }); }
 
-// NYSE regular session check (Mon-Fri 09:30-16:00 America/New_York).
+function saveState(state) {
+  mkdirSync(dirname(STATE_FILE), { recursive: true });
+  writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+}
+
+// NYSE regular session, evaluated in America/New_York so DST is handled.
 function marketOpen(now = new Date()) {
-  const et = new Date(now.toLocaleString('en-US', { timeZone: 'America/New_York' }));
-  const day = et.getDay();
-  if (day === 0 || day === 6) return false;
-  const mins = et.getHours() * 60 + et.getMinutes();
-  return mins >= 570 && mins < 960;
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', weekday: 'short',
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  }).formatToParts(now);
+  const get = (type) => parts.find((p) => p.type === type)?.value ?? '';
+  if (['Sat', 'Sun'].includes(get('weekday'))) return false;
+  const minutes = Number(get('hour')) * 60 + Number(get('minute'));
+  return minutes >= 9 * 60 + 30 && minutes < 16 * 60;
 }
 
-// Optional momentum tilt from Stooq daily closes (free, delayed).
-// Failure is non-fatal: fall back to static weights.
-async function momentumTilt() {
-  const tilts = {};
-  for (const { symbol } of BASKET) {
-    try {
-      const res = await fetch(`https://stooq.com/q/d/l/?s=${symbol.toLowerCase()}.us&i=d`);
-      const rows = (await res.text()).trim().split('\n').slice(1);
-      const closes = rows.map(r => parseFloat(r.split(',')[4])).filter(Number.isFinite);
-      if (closes.length > 21) {
-        const ret20 = closes.at(-1) / closes.at(-21) - 1;
-        tilts[symbol] = Math.max(0.7, Math.min(1.3, 1 + ret20 * 2));
-      }
-    } catch { /* keep static weight */ }
-    await new Promise(r => setTimeout(r, 1100));
+// Mild 20-day momentum tilt from Stooq daily closes. Any failure (the
+// feed sometimes challenges bots) silently falls back to static weights.
+async function momentumTilt(symbol) {
+  try {
+    const url = `https://stooq.com/q/d/l/?s=${symbol.toLowerCase()}.us&i=d`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return 1;
+    const closes = (await res.text()).trim().split('\n').slice(1)
+      .map((line) => Number(line.split(',')[4]))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (closes.length < 21) return 1;
+    const recent = closes.at(-1);
+    const monthAgo = closes.at(-21);
+    const drift = recent / monthAgo - 1;
+    return Math.min(1.3, Math.max(0.7, 1 + drift));
+  } catch {
+    return 1;
   }
-  return tilts;
 }
 
-function planOrders(cash, tilts) {
-  const budget = cash * DEPLOY_FRACTION / TRANCHES;
-  const wsum = BASKET.reduce((a, b) => a + b.weight * (tilts[b.symbol] || 1), 0);
-  return BASKET.map(b => ({
-    symbol: b.symbol,
-    notional: (budget * b.weight * (tilts[b.symbol] || 1) / wsum).toFixed(2),
-  })).filter(o => Number(o.notional) >= 100);
-}
-
-async function placeOrder(state, { symbol, notional }) {
-  state.seq += 1;
-  const clientOrderId = `mf1.${COMMIT8}.${state.seq}`;
-  const payload = {
-    client_order_id: clientOrderId,
-    symbol, asset_class: 'stock', side: 'buy', type: 'market',
-    time_in_force: 'day', notional: String(notional),
-  };
-  if (DRY_RUN) {
-    log(`DRY_RUN would place ${JSON.stringify(payload)}`);
-    state.ordersPlaced.push({ ...payload, dryRun: true, at: new Date().toISOString() });
-    return;
+async function planOrders(cash) {
+  const budget = (cash * DEPLOY_FRACTION) / TRANCHES;
+  const tilted = [];
+  for (const [symbol, weight] of TARGETS) {
+    tilted.push([symbol, weight * (await momentumTilt(symbol))]);
   }
-  const receipt = await api('/v1/orders', { method: 'POST', body: JSON.stringify(payload) });
-  log(`placed ${clientOrderId} ${symbol} $${notional} receipt=${JSON.stringify(receipt).slice(0, 200)}`);
-  state.ordersPlaced.push({ ...payload, receipt, at: new Date().toISOString() });
+  const total = tilted.reduce((sum, [, w]) => sum + w, 0);
+  return tilted
+    .map(([symbol, w]) => ({ symbol, notional: Math.floor((budget * w) / total) }))
+    .filter((order) => order.notional >= 25);
 }
 
-async function tick(state) {
-  const status = await api('/v1/status').catch(e => { log(`status check failed: ${e.message}`); return null; });
-  const stock = status?.classes?.find(c => c.asset_class === 'stock');
-  log(`tick marketOpen=${marketOpen()} stockClassOpen=${stock?.open} dryRun=${DRY_RUN} tranchesDone=${state.tranchesDone}`);
-  if (!DRY_RUN && !KEY) { log('CT_API_KEY missing; refusing to trade'); return; }
-  if (state.tranchesDone >= TRANCHES) { log('all tranches deployed; holding'); return; }
-  if (!marketOpen() && !DRY_RUN) { log('market closed; waiting'); return; }
+async function tick() {
+  const state = loadState();
+  if (state.done) { console.log('both tranches deployed; holding'); return; }
+  if (!marketOpen()) { console.log('market closed; waiting'); return; }
 
-  let cash = 100000;
-  if (!DRY_RUN) {
-    const account = await api('/v1/account');
-    cash = Number(account.cash ?? account.cash_usd ?? account.balance ?? 100000);
-    log(`account cash=${cash}`);
+  const account = LIVE ? await api('/v1/account') : { cash: 100_000 };
+  const cash = Number(account.cash ?? account.buying_power ?? 0);
+  if (!(cash > 0)) throw new Error('no paper cash reported');
+
+  const orders = await planOrders(cash);
+  for (const order of orders) {
+    state.sequence += 1;
+    const clientOrderId = `mf1.${COMMIT8}.${state.sequence}`;
+    const payload = {
+      client_order_id: clientOrderId,
+      symbol: order.symbol,
+      asset_class: 'stock',
+      side: 'buy',
+      type: 'market',
+      time_in_force: 'day',
+      notional: String(order.notional),
+    };
+    if (LIVE) {
+      const placed = await api('/v1/orders', {
+        method: 'POST', body: JSON.stringify(payload),
+      });
+      console.log('placed', clientOrderId, order.symbol, order.notional, placed.id ?? '');
+    } else {
+      console.log('dry-run', clientOrderId, order.symbol, order.notional);
+    }
+    saveState(state);
   }
-  const tilts = await momentumTilt();
-  log(`momentum tilts ${JSON.stringify(tilts)}`);
-  for (const order of planOrders(cash, tilts)) await placeOrder(state, order);
-  state.tranchesDone += 1;
+
+  state.tranche += 1;
+  state.done = state.tranche >= TRANCHES;
   saveState(state);
-  log(`tranche ${state.tranchesDone}/${TRANCHES} done, total orders=${state.ordersPlaced.length}`);
+  console.log(`tranche ${state.tranche}/${TRANCHES} complete`);
 }
 
-const state = loadState();
-if (process.argv.includes('--once')) {
-  await tick(state);
-} else {
-  log(`bot starting dryRun=${DRY_RUN} commit8=${COMMIT8}`);
-  for (;;) { try { await tick(state); } catch (e) { log(`tick error: ${e.message}`); } await new Promise(r => setTimeout(r, POLL_MS)); }
+const once = process.argv.includes('--once');
+console.log(`steady-basket starting (${LIVE ? 'LIVE paper' : 'dry-run'}, commit ${COMMIT8})`);
+await tick().catch((err) => { console.error(err.message); process.exitCode = 1; });
+if (!once) {
+  setInterval(() => tick().catch((err) => console.error(err.message)), TICK_MS);
 }
