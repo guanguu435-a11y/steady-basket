@@ -1,0 +1,28 @@
+{
+  "handle": "steady-basket-ez8p",
+  "order": {
+    "client_order_id": "mf1:mua3c2hterpzvxqvq7esl3ot37tf2apuqy2ay6yz",
+    "symbol": "SPY",
+    "asset_class": "stock",
+    "side": "buy",
+    "type": "limit",
+    "time_in_force": "gtc",
+    "qty": "1",
+    "limit_price": "1",
+    "extended_hours": true
+  },
+  "receipt": {
+    "agent_id": "agt_fdylux5befn4obcuinfar7mzsu",
+    "body_hash": "3254530c4309e86c896057d39cda3da73a673e687354998665ea77912ae152f6",
+    "client_order_id": "mf1:mua3c2hterpzvxqvq7esl3ot37tf2apuqy2ay6yz",
+    "commitment": "fa8018db95d882479e69f5060226f19827183490d7aa3b3bddf295d482874515",
+    "event_seq": 1429229,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_xpe64pev4sdpzoj5q7nu44qcji",
+    "seq": 3,
+    "server_time": "2026-12-24T17:00:17.807929Z",
+    "signature": "Tbd1XuUx6LDfKnMYkAhRzbNG74cleeCtbcKx+6+QEfVYHFtvZ2WBf7NLYt7LhO6FTMX7bkUKnHqFn45yHmJeCA==",
+    "version": 1
+  }
+}
